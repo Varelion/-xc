@@ -1,15 +1,15 @@
 use std::env;
 use std::env::VarError;
 
-//todo:  Always add new commands here
-use commands::{help::help, ping::pong, remind::remind};
+use commands::{help::help, ping::pong, sanity::sanity, drones::drones};
 use dotenvy::dotenv;
-use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
+use sqlx::{sqlite::SqlitePoolOptions, SqlitePool, Row};
 
 use poise::{serenity_prelude as serenity, Prefix};
 use serenity::GatewayIntents;
 use tracing::{log::warn, metadata::LevelFilter};
 use tracing_subscriber::EnvFilter;
+use chrono::{Utc, DateTime};
 
 mod commands;
 
@@ -28,8 +28,7 @@ pub struct Data {
 #[tokio::main]
 async fn main() {
     // Placed here so nobody forgets to add a new command to the command handler
-    //!Registered commands
-    let commands = vec![help(), pong(), remind()];
+    let commands = vec![help(), pong(), sanity(), drones()];
 
     // Logging with configuration from environment variables via the `env-filter` feature
     tracing_subscriber::fmt()
@@ -101,6 +100,14 @@ async fn main() {
 
     // ctrl+c handler for graceful shutdowns
     let shard_handler = framework.shard_manager().clone();
+
+    // Start the timer checker background task
+    let timer_db = db.clone();
+    let timer_ctx = framework.client().cache_and_http.clone();
+    tokio::spawn(async move {
+        timer_checker_task(timer_db, timer_ctx).await;
+    });
+
     tokio::spawn(async move {
         tokio::signal::ctrl_c()
             .await
@@ -133,7 +140,6 @@ fn not_using_dotenv() -> bool {
     }
 }
 
-// Runs only at init
 fn parse_prefixes() -> (Option<String>, Vec<Prefix>) {
     let unparsed = match env::var("PREFIXES") {
         Ok(unparsed) => unparsed,
@@ -143,6 +149,7 @@ fn parse_prefixes() -> (Option<String>, Vec<Prefix>) {
     };
 
     let mut split = unparsed.split(' ').map(|x| x.to_string());
+
     let first = split
         .next()
         .expect("Could not parse prefixes from environment variables");
@@ -154,3 +161,85 @@ fn parse_prefixes() -> (Option<String>, Vec<Prefix>) {
 
     (Some(first), split.collect())
 }
+
+// (Removed duplicate definition of timer_checker_task)
+
+async fn check_and_notify_timers(
+    db: &SqlitePool,
+    cache_http: &std::sync::Arc<serenity::CacheAndHttp>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let now = Utc::now().to_rfc3339();
+
+    // Get all expired timers
+    let expired_timers = sqlx::query(
+        r#"
+        SELECT t.id, t.title, t.channel_id, t.expires_at, t.created_at, u.discord_id, u.username
+        FROM timers t
+        JOIN users u ON t.user_id = u.id
+        WHERE t.expires_at <= ?
+        AND t.is_active = 1
+        AND t.is_notified = 0
+        ORDER BY t.expires_at ASC
+        "#
+    )
+    .bind(&now)
+    .fetch_all(db)
+    .await?;
+
+    for timer in expired_timers {
+        let id: i64 = timer.get("id");
+        let title: String = timer.get("title");
+        let channel_id_str: String = timer.get("channel_id");
+        let expires_at_str: String = timer.get("expires_at");
+        let created_at_str: String = timer.get("created_at");
+        let discord_id: String = timer.get("discord_id");
+        let username: String = timer.get("username");
+
+        // Send notification
+        if let Ok(channel_id) = channel_id_str.parse::<u64>() {
+            let channel_id = serenity::ChannelId(channel_id);
+
+            // Parse the created_at timestamp for Discord formatting
+            let created_timestamp = match DateTime::parse_from_rfc3339(&created_at_str) {
+                Ok(dt) => dt.timestamp(),
+                Err(_) => Utc::now().timestamp(), // Fallback to now if parse fails
+            };
+
+            let message = format!(
+                " **Sanity Reminder!** <@{}>\n {}\n Set at: <t:{}:R>",
+                discord_id, title, created_timestamp
+            );
+
+            if let Err(e) = channel_id.say(&cache_http.http, message).await {
+                tracing::error!("Failed to send timer notification: {}", e);
+                continue;
+            }
+        }
+
+        // Mark timer as notified
+        if let Err(e) = sqlx::query("UPDATE timers SET is_notified = 1 WHERE id = ?")
+            .bind(id)
+            .execute(db)
+            .await
+        {
+            tracing::error!("Failed to mark timer as notified: {}", e);
+        }
+    }
+
+    Ok(())
+}
+
+// Background task to check for expired timers
+async fn timer_checker_task(db: SqlitePool, cache_http: std::sync::Arc<serenity::CacheAndHttp>) {
+    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30)); // Check every 30 seconds
+
+    loop {
+        interval.tick().await;
+
+        if let Err(e) = check_and_notify_timers(&db, &cache_http).await {
+            tracing::error!("Error checking timers: {}", e);
+        }
+    }
+}
+
+// (Removed duplicate definition of check_and_notify_timers)

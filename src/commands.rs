@@ -1,3 +1,4 @@
+pub mod drones;
 pub mod help;
 pub mod ping;
-pub mod remind;
+pub mod sanity;
