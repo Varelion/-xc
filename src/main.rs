@@ -1,7 +1,8 @@
 use std::env;
 use std::env::VarError;
 
-use commands::{help::help, ping::pong};
+//todo:  Always add new commands here
+use commands::{help::help, ping::pong, remind::remind};
 use dotenvy::dotenv;
 use sqlx::{sqlite::SqlitePoolOptions, SqlitePool};
 
@@ -27,7 +28,8 @@ pub struct Data {
 #[tokio::main]
 async fn main() {
     // Placed here so nobody forgets to add a new command to the command handler
-    let commands = vec![help(), pong()];
+    //!Registered commands
+    let commands = vec![help(), pong(), remind()];
 
     // Logging with configuration from environment variables via the `env-filter` feature
     tracing_subscriber::fmt()
@@ -131,6 +133,7 @@ fn not_using_dotenv() -> bool {
     }
 }
 
+// Runs only at init
 fn parse_prefixes() -> (Option<String>, Vec<Prefix>) {
     let unparsed = match env::var("PREFIXES") {
         Ok(unparsed) => unparsed,
@@ -140,7 +143,6 @@ fn parse_prefixes() -> (Option<String>, Vec<Prefix>) {
     };
 
     let mut split = unparsed.split(' ').map(|x| x.to_string());
-
     let first = split
         .next()
         .expect("Could not parse prefixes from environment variables");
